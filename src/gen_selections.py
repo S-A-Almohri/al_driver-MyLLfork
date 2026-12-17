@@ -1016,7 +1016,7 @@ def _build_a_atomic_from_file(amat_path, fm_setup_path=None, traj_list_path=None
 
 
 def _compute_cluster_gamma_from_amat(cand_amat_path, inverse_a_subset, all_clusters,
-                                     component=False):
+                                     component=False, kept_columns=None):
     """
     Compute per-cluster mean gamma by streaming the candidate A matrix.
 
@@ -1027,20 +1027,47 @@ def _compute_cluster_gamma_from_amat(cand_amat_path, inverse_a_subset, all_clust
     by a single high-gamma atom.
 
     If component is True, each force row (fx, fy, fz) is scored on its own
-    against inverse_a_subset (width n_feat) and the atom gamma is the max of
-    its three components; otherwise the three rows are hstacked into one atom
-    row (width 3*n_feat) before scoring.
+    against inverse_a_subset and the atom gamma is the max of its three
+    components; otherwise the three rows are hstacked into one atom row
+    before scoring.
+
+    kept_columns: optional 1-D int array of feature indices (into each force
+    component row, or into the hstacked row when component=False) matching
+    DOPT_MAXVOL/kept_columns.txt. Required when inverse width < raw n_feat
+    after QR rank-drop.
     """
     cluster_gamma = []
     n_atoms_total = 0
     n_feat        = _read_amat_nfeat(cand_amat_path)
+    inv_w         = int(inverse_a_subset.shape[0])
 
-    expected_width = n_feat if component else 3 * n_feat
-    if inverse_a_subset.shape[0] != expected_width:
-        print("ERROR (gen_subset_dopt): inverse_A_subset width {} does not match "
-              "candidate descriptor width {}.".format(
-                  inverse_a_subset.shape[0], expected_width))
-        exit()
+    if kept_columns is not None:
+        kept = np.asarray(kept_columns, dtype=int).reshape(-1)
+        if kept.size != inv_w:
+            print("ERROR (gen_subset_dopt): kept_columns length {} != "
+                  "inverse_A_subset width {}.".format(kept.size, inv_w))
+            exit()
+        if kept.size and (kept.min() < 0 or kept.max() >= n_feat):
+            # FITENER=false candidates may already omit trailing energy-offset
+            # columns that were zero-dropped from A_atomic. If kept still
+            # indexes the longer A_atomic space, restrict to indices that
+            # exist on the candidate rows.
+            if np.any(kept >= n_feat):
+                print("ERROR (gen_subset_dopt): kept_columns max {} >= candidate "
+                      "n_feat {}. Inverse/kept from maxvol do not align with "
+                      "descriptor A.txt width.".format(int(kept.max()), n_feat))
+                exit()
+        print("gen_subset_dopt: applying kept_columns mask "
+              "({} of {} candidate features)".format(kept.size, n_feat))
+    else:
+        kept = None
+        expected_width = n_feat if component else 3 * n_feat
+        if inv_w != expected_width:
+            print("ERROR (gen_subset_dopt): inverse_A_subset width {} does not match "
+                  "candidate descriptor width {}. Pass kept_columns from "
+                  "DOPT_MAXVOL/kept_columns.txt if columns were dropped."
+                  .format(inv_w, expected_width))
+            exit()
 
     with open(cand_amat_path, 'r') as fstream:
         for n_atoms, _ in all_clusters:
@@ -1053,11 +1080,15 @@ def _compute_cluster_gamma_from_amat(cand_amat_path, inverse_a_subset, all_clust
                 if component:
                     atom_max = -np.inf
                     for atomic_row in (fx, fy, fz):
+                        if kept is not None:
+                            atomic_row = atomic_row[kept]
                         dot_products = atomic_row @ inverse_a_subset
                         atom_max = max(atom_max, float(np.max(dot_products)))
                     atom_gammas.append(atom_max)
                 else:
-                    atomic_row   = np.concatenate((fx, fy, fz))
+                    atomic_row = np.concatenate((fx, fy, fz))
+                    if kept is not None:
+                        atomic_row = atomic_row[kept]
                     dot_products = atomic_row @ inverse_a_subset
                     atom_gammas.append(float(np.max(dot_products)))
 
@@ -1079,12 +1110,13 @@ def gen_subset_dopt(**kwargs):
         2. Submit TWO compute-node jobs in parallel:
              (a) chimes_lsq → candidate design matrix b (A.txt)
              (b) run_dopt_maxvol.py → A_atomic, drop exact-zero cols (energy
-                 offsets), plain maxvol, square inverse_A_subset.npy matching
-                 FITENER=false candidate width (no SVD)
+                 offsets), QR-drop any remaining rank-deficient cols
+                 (matrix_rank + column pivoting), plain maxvol, square
+                 inverse_A_subset.npy + kept_columns.txt (no SVD basis)
            Maxvol is intentionally NOT run on the head/login node.
         3. Wait until both jobs finish.
-        4. Stream the candidate A.txt against inverse_A_subset to get per-cluster
-           mean atomic gamma.
+        4. Stream the candidate A.txt against inverse_A_subset (with the same
+           kept_columns mask) to get per-cluster mean atomic gamma.
         5. Keep clusters with gamma in [gamma_min, gamma_max].
         6. Write all.xyzlist.dat and all.selection.dat; save diagnostic PDF.
 
@@ -1345,6 +1377,13 @@ def gen_subset_dopt(**kwargs):
     a_atomic_src = os.path.join(MAXVOL_DIR, "A_atomic.txt")
     if os.path.exists(a_atomic_src):
         helpers.run_bash_cmnd("cp " + a_atomic_src + " A_atomic.txt")
+    kept_src = os.path.join(MAXVOL_DIR, "kept_columns.txt")
+    kept_columns = None
+    if os.path.exists(kept_src):
+        helpers.run_bash_cmnd("cp " + kept_src + " kept_columns.txt")
+        kept_columns = np.loadtxt(kept_src, dtype=int)
+        if np.ndim(kept_columns) == 0:
+            kept_columns = np.array([int(kept_columns)], dtype=int)
 
     print("gen_subset_dopt: both jobs finished; loading inverse_A_subset from", inv_path)
     inverse_a_subset = np.load(inv_path)
@@ -1354,7 +1393,8 @@ def gen_subset_dopt(**kwargs):
     ################################
 
     cluster_gamma, n_atoms_cand = _compute_cluster_gamma_from_amat(
-        cand_amat_path, inverse_a_subset, all_clusters, component=COMPONENT)
+        cand_amat_path, inverse_a_subset, all_clusters, component=COMPONENT,
+        kept_columns=kept_columns)
 
     del inverse_a_subset
     gc.collect()
