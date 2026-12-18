@@ -84,6 +84,75 @@ def cleanup_and_setup(*argv, **kwargs):
         else:
             helpers.run_bash_cmnd("mkdir -p  " + CP2K_dir + "/CASE-" + repr(args_this_case))    
  
+# CP2K outs that should be treated as permanently impossible (do not keep resubmitting).
+_CP2K_IMPOSSIBLE_MARKERS = (
+    "SCF run NOT converged",
+    "Use the LSD option for an odd number of electrons",
+    "odd number of electrons",
+)
+
+
+def _mark_impossible_cp2k_jobs_in_cwd():
+    """
+    In a CASE-* directory: rename impossible CP2K jobs to *.ignored so continue_job
+    no longer counts them. Returns number of jobs newly ignored.
+
+    Triggers:
+      - known fatal messages in *.cp2k.out (SCF not converged, LSD/odd-electron abort)
+      - >=2 attempts in *.tries and still no *.cp2k_traj.forces (run_cp2k.cmd permanent skip)
+    """
+
+    n_ignored = 0
+
+    for out in sorted(glob.glob("*.cp2k.out")):
+        if out.endswith(".ignored"):
+            continue
+
+        base = out[:-len(".cp2k.out")]  # TAG; cluster/MD both end with ".xyz"
+        frc = base + ".cp2k_traj.forces"
+        tries_path = base + ".tries"
+
+        reason = None
+        try:
+            text = open(out, "r", errors="replace").read()
+        except Exception:
+            text = ""
+
+        for marker in _CP2K_IMPOSSIBLE_MARKERS:
+            if marker in text:
+                reason = marker
+                break
+
+        if reason is None and (not os.path.isfile(frc)):
+            n_tries = 0
+            if os.path.isfile(tries_path):
+                try:
+                    n_tries = open(tries_path, "r", errors="replace").read().count("Attempt")
+                except Exception:
+                    n_tries = 0
+            if n_tries >= 2:
+                reason = ">=2 tries and no forces file"
+
+        if reason is None:
+            continue
+
+        print("        Ignoring impossible CP2K job:", base)
+        print("            reason:", reason)
+
+        # base ends with ".xyz" → base+".xyz" is the "*.xyz.xyz" geometry used in counts
+        for suf in (".cp2k.out", ".xyz", ".cell", ".tries", ".cp2k_traj.forces"):
+            path = base + suf
+            if os.path.isfile(path):
+                try:
+                    os.rename(path, path + ".ignored")
+                except Exception as exc:
+                    print("            WARNING: could not rename", path, ":", exc)
+
+        n_ignored += 1
+
+    return n_ignored
+
+
 def continue_job(*argv, **kwargs):    
 
     """ 
@@ -141,23 +210,21 @@ def continue_job(*argv, **kwargs):
         
             os.chdir("CP2K-" + args_targets[i] + "/" + CASE_PATH)
 
-            # Count the number of possible jobs
-            
-            count_xyz    = len(glob.glob("case*.xyz.xyz")) 
-            count_forces = len(glob.glob("case*.forces")) 
-            
-            # Check for convergence issues
-            
-            ###This has been commented out but should be checked at some point to know why it was here when main also calls it?
-            # check_convergence(-1, args_case,args_targets, True) # First arg isn't used
-         
-            # Count the number of completed jobs
-            
-            count_out = len(glob.glob("case*.cp2k.out"))
+            # Drop permanent failures (LSD/odd-e, SCF not converged, exhausted tries)
+            # before counting so we do not infinite-resubmit.
+            n_ign = _mark_impossible_cp2k_jobs_in_cwd()
+            if n_ign > 0:
+                print("        Newly ignored impossible jobs:", n_ign)
+
+            # Cluster (CP2K-all) files are CFG_REPO-*.xyz.xyz; MD (CP2K-20) files are case_*_#*.xyz.xyz
+            count_xyz    = len(glob.glob("*.xyz.xyz"))
+            count_forces = len(glob.glob("*.cp2k_traj.forces"))
+            count_out    = len(glob.glob("*.cp2k.out"))
 
             print("")
             print("        Counted .xyz:   ", count_xyz)
             print("        Counted .forces:", count_forces)
+            print("        Counted .cp2k.out:", count_out)
             
             
             # If all jobs haven't completed, resubmit
@@ -190,9 +257,8 @@ def check_convergence(my_ALC, *argv, **kwargs):
     Checks whether CP2K jobs have completed within their requested SCF steps
     
     Usage: check_convergence(my_ALC, no. cases, cp2k_job_types)
-     
-    # WARNING: This functionality is not used right now. If the CP2K job
-    #          doesn't converge, we will declare the problem "impossible" and ignore it
+
+    Also marks as *.ignored: LSD/odd-electron aborts and other impossible CP2K failures.
            
     """
     
@@ -211,24 +277,8 @@ def check_convergence(my_ALC, *argv, **kwargs):
         args_from    = argv[2] # Called from continue_job?
 
 
-    # CP2K specific controls
-    
-    # ...
-
-    # Overall job controls    
-    
-    # ...
-    
-    #print helpers.run_bash_cmnd("pwd")
-    
-    #os.chdir("ALC-" + `my_ALC`)
-    
-    # At this point, I'm not sure if CP2K prints anything if convergence not reached within requested SCF steps
-    # Also note that CP2K has two SCF loops, inner and outer
-    
-    
     ######
-    # Generate a list of all CP2K jobs that crashed
+    # Generate a list of all CP2K jobs that crashed / are impossible
 
     loc = helpers.run_bash_cmnd("pwd").strip()
     
@@ -251,56 +301,26 @@ def check_convergence(my_ALC, *argv, **kwargs):
         print(prefix + "Working on:","CP2K-" + args_targets[i])
     
         os.chdir("CP2K-" + args_targets[i])
-        
-        # Clear out the "tries" file so we try to achieve convergence one more time
-
-        # THIS LINE IS COMMENTED OUT AND NEEDS TO BE INVESTIGATED!!!!!
-        #####
-        # helpers.run_bash_cmnd("rm -f *.tries")
-        #####
-        # Build the list of failed jobs for the current CP2K job type (i.e. "all" or "20")
-    
-        base_list = []    
 
         iter_list = range(args_cases)
         
         if args_from:
-            iter_list = range(args_cases,args_cases+1,1)
+            iter_list = range(args_cases, args_cases+1, 1)
         
         for j in iter_list:
-            
-                tmp_list = sorted(glob.glob("CASE-" + repr(j) + "/*.cp2k.out")) # list of all .cp2k.out files for the current ALC's CP2K-20 or CP2K-all specific t/p case
-                
-                for k in range(len(tmp_list)):
+            case_dir = "CASE-" + repr(j)
+            if not os.path.isdir(case_dir):
+                continue
+            os.chdir(case_dir)
+            n_ign = _mark_impossible_cp2k_jobs_in_cwd()
+            total_failed += n_ign
+            os.chdir("..")
 
-                    if len(helpers.findinfile("SCF run NOT converged",tmp_list[k]))  > 0:
-                        base_list.append('.'.join(tmp_list[k].split(".")[0:4]))
-        
-        if len(base_list) > 0:
-        
-            print("Found",len(base_list),"job(s) with error SCF \"run NOT converged\":")
-            
-            for j in range(len(base_list)):
-                print("-",base_list[j])
-            print("Declaring the problem impossible - renaming to *.ignored and skipping.")
-        
-        total_failed += len(base_list)
-        
-        # Renaiming corresponding .out and .xyz files
-        
-        for j in range(len(base_list)):
-            helpers.run_bash_cmnd("mv " + base_list[j] + ".cp2k.out "                 + base_list[j] + ".cp2k.out"           + ".ignored")   
-            helpers.run_bash_cmnd("mv " + base_list[j] + ".xyz "                      + base_list[j] + ".xyz"                + ".ignored")   
-            helpers.run_bash_cmnd("mv " + base_list[j] + ".cp2k_traj.forces "         + base_list[j] + ".cp2k_traj.forces"   + ".ignored")   
+        os.chdir(loc)
 
-
-
-    total_failed = 0
-    
     os.chdir(loc)
     
-    
-    return  total_failed
+    return total_failed
     
 def generate_cell_and_crds(inxyz, *argv): 
     
@@ -814,7 +834,8 @@ def setup_cp2k(my_ALC, *argv, **kwargs):
     
             job_task.append("ATOMS[" + repr(k) + "]=" + atm_types[k] + '\n')
     
-        job_task.append("for j in $(ls *\#*xyz.xyz)         ")
+        # Match both cluster CFG_REPO-*.xyz.xyz and MD case_*_#*.xyz.xyz naming
+        job_task.append("for j in $(ls *.xyz.xyz)         ")
         job_task.append("do                             ")
         job_task.append("    TAG=${j%*.xyz}             ")      
         job_task.append("    cp ${TAG}.xyz incfg.xyz    ")

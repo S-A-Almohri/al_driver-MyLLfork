@@ -38,7 +38,7 @@ def get_repo_energies(*argv, **kwargs):
     # Overall job controls
     
     default_keys[3 ] = "job_name"          ; default_values[3 ] = "dmb_enr"     # Name for ChIMES lsq job
-    default_keys[4 ] = "job_nodes"         ; default_values[4 ] = "4"           # Number of nodes for ChIMES lsq job
+    default_keys[4 ] = "job_nodes"         ; default_values[4 ] = "1"           # Number of nodes for dumb-energy job
     default_keys[5 ] = "job_ppn"           ; default_values[5 ] = "36"          # Number of processors per node for ChIMES lsq job
     default_keys[6 ] = "job_walltime"      ; default_values[6 ] = "01:00:00"    # Walltime in hours for ChIMES lsq job
     default_keys[7 ] = "job_queue"         ; default_values[7 ] = "pdebug"      # Queue for ChIMES lsq job
