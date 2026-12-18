@@ -109,6 +109,7 @@ def print_help():
     PARAM.append("CALC_REPO_ENER_CENT_TIME");       VARTYP.append("str");           DETAILS.append("Walltime for ChIMES \"dumb\" energy calculations for central repository clusters")
     PARAM.append("CALC_REPO_ENER_QUEUE");           VARTYP.append("str");           DETAILS.append("Queue to submit cluster ChIMES \"dumb\" energy calculations for candidate clusters to")
     PARAM.append("CALC_REPO_ENER_TIME");            VARTYP.append("str");           DETAILS.append("Walltime for ChIMES \"dumb\" energy calculations for candidate clusters")
+    PARAM.append("CALC_REPO_ENER_NODES");           VARTYP.append("int");           DETAILS.append("Number of nodes for ChIMES \"dumb\" energy (dmb_enr) jobs (default: 1)")
     PARAM.append("BULK_QM_METHOD");                 VARTYP.append("str");           DETAILS.append("Specifies which nominal QM code to use for bulk configurations; options are \"VASP\" or \"DFTB+\"")
     PARAM.append("IGAS_QM_METHOD");                 VARTYP.append("str");           DETAILS.append("Specifies which nominal QM code to use for gas configurations; options are \"VASP\", \"DFTB+\", and \"Gaussian\"")
     PARAM.append("QM_FILES");                       VARTYP.append("str");           DETAILS.append("Absolute path to QM input files")
@@ -1686,8 +1687,17 @@ def verify(user_config):
             print("WARNING: Option config.CALC_REPO_ENER_TIME was not set")
             print("         Will use a value of \"04:00:00\"")
 
-            user_config.CALC_REPO_ENER_TIME =  "04:00:00"                
-            
+            user_config.CALC_REPO_ENER_TIME =  "04:00:00"
+
+        if not hasattr(user_config,'CALC_REPO_ENER_NODES'):
+
+            # Nodes for candidate (and central) ChIMES dumb-energy jobs
+
+            print("WARNING: Option config.CALC_REPO_ENER_NODES was not set")
+            print("         Will use a value of 1")
+
+            user_config.CALC_REPO_ENER_NODES = 1
+
 
     ################################
     ##### QM-Specific variables

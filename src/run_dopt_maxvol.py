@@ -2,18 +2,22 @@
 """
 Compute-node entry point for D-optimality maxvol + pseudo-inverse.
 
-Builds A_atomic from the training design matrix, drops exact-zero columns
-(energy offsets in force-only A), runs plain maxvol, and writes a square
-inverse matching FITENER=false candidate descriptor width:
+Builds A_atomic from the training design matrix, then:
+  1. Drops exact-zero columns (energy offsets on force-only A)
+  2. If still rank-deficient (np.linalg.matrix_rank, production default tol),
+     drops extra dependent columns via QR with column pivoting
+  3. Runs plain maxvol on the full-rank column subset
+
+Writes:
   - A_atomic.txt
-  - kept_columns.txt
-  - inverse_A_subset.npy   (n_kept x n_kept)
+  - kept_columns.txt          (original A_atomic column indices to keep)
+  - dropped_qr_dependent.txt  (optional; QR-dropped original indices)
+  - inverse_A_subset.npy      (n_kept x n_kept)
   - maxvol_pivots.txt
   - dopt_maxvol.log
 
-No SVD truncation: that would leave the reference in a projected basis
-while candidates stay in the full force-feature space. Zero-drop alone keeps
-both sides aligned by column index.
+No SVD feature truncation: dropped columns stay in the original basis.
+Candidates must apply the same kept_columns mask before scoring gamma.
 """
 
 from __future__ import print_function
@@ -35,7 +39,7 @@ import gen_selections  # noqa: E402
 
 def run_maxvol(amat_path, fm_setup, traj_list_path, component, rcond, outdir):
     """
-    Stream-build A_atomic, drop null columns, maxvol, write square inverse.
+    Stream-build A_atomic, drop null/dependent columns, maxvol, write inverse.
 
     Returns
     -------
@@ -56,7 +60,8 @@ def run_maxvol(amat_path, fm_setup, traj_list_path, component, rcond, outdir):
     say("run_dopt_maxvol: amat_path={}".format(amat_path))
     say("run_dopt_maxvol: fm_setup={}".format(fm_setup))
     say("run_dopt_maxvol: component={}, rcond={}".format(component, rcond))
-    say("run_dopt_maxvol: mode=zero-column-drop + plain maxvol (no SVD)")
+    say("run_dopt_maxvol: mode=zero-column-drop + QR rank-drop + plain maxvol "
+        "(no SVD basis)")
 
     # A_comb at ALC>0 needs cumulative traj_list layout (ALC-0..N), not the
     # short current-only traj_list.dat that gen_ff writes for new frames.
@@ -111,9 +116,7 @@ def run_maxvol(amat_path, fm_setup, traj_list_path, component, rcond, outdir):
     gc.collect()
 
     n_kept_cols = A_work.shape[1]
-    say("run_dopt_maxvol: A_work shape after column drop: {}".format(A_work.shape))
-    np.savetxt(os.path.join(outdir, "kept_columns.txt"),
-               keep_cols, fmt="%d")
+    say("run_dopt_maxvol: A_work shape after zero-drop: {}".format(A_work.shape))
 
     if n_rows_atomic < n_kept_cols:
         say("ERROR: A_work is fat after column drop ({} rows < {} cols)."
@@ -121,18 +124,55 @@ def run_maxvol(amat_path, fm_setup, traj_list_path, component, rcond, outdir):
         log.close()
         sys.exit(1)
 
-    ref_rank = np.linalg.matrix_rank(A_work)
-    if ref_rank < n_kept_cols:
-        say("ERROR: A_work is still rank deficient after zero-drop "
-            "(rank {} < {} cols). Cannot form a nonsingular square maxvol "
-            "block while keeping descriptor column alignment. Inspect A_work "
-            "or relax the potential / remove redundant features."
-            .format(ref_rank, n_kept_cols))
-        log.close()
-        sys.exit(1)
+    # Same rank API / default tol as the previous hard abort.
+    ref_rank = int(np.linalg.matrix_rank(A_work))
+    say("run_dopt_maxvol: matrix_rank = {} / {}".format(ref_rank, n_kept_cols))
 
-    say("run_dopt_maxvol: A_work full column rank "
-        "({} == {}).".format(ref_rank, n_kept_cols))
+    if ref_rank < n_kept_cols:
+        # QR pivoting selects which ref_rank columns to keep (original basis).
+        try:
+            from scipy.linalg import qr as scipy_qr
+        except ImportError:
+            say("ERROR: scipy.linalg.qr required to drop {} rank-deficient "
+                "columns.".format(n_kept_cols - ref_rank))
+            log.close()
+            sys.exit(1)
+
+        say("run_dopt_maxvol: rank deficiency {}; QR column pivoting to keep "
+            "{} columns...".format(n_kept_cols - ref_rank, ref_rank))
+        _Q, _R, piv = scipy_qr(A_work, mode="economic", pivoting=True)
+        del _Q, _R
+        gc.collect()
+
+        keep_local = np.sort(np.asarray(piv[:ref_rank], dtype=int))
+        drop_local = np.sort(np.asarray(piv[ref_rank:], dtype=int))
+        drop_qr_orig = keep_cols[drop_local]
+        keep_cols = keep_cols[keep_local]
+
+        say("run_dopt_maxvol: QR-dropped original columns ({}): {}".format(
+            len(drop_qr_orig), drop_qr_orig.tolist()))
+        np.savetxt(os.path.join(outdir, "dropped_qr_dependent.txt"),
+                   drop_qr_orig, fmt="%d")
+
+        A_work = np.ascontiguousarray(A_work[:, keep_local])
+        n_kept_cols = A_work.shape[1]
+        say("run_dopt_maxvol: A_work shape after QR-drop: {}".format(A_work.shape))
+
+        rank_check = int(np.linalg.matrix_rank(A_work))
+        if rank_check != n_kept_cols:
+            say("ERROR: still rank-deficient after QR-drop "
+                "(rank {} < {} cols).".format(rank_check, n_kept_cols))
+            log.close()
+            sys.exit(1)
+    else:
+        say("run_dopt_maxvol: A_work full column rank "
+            "({} == {}).".format(ref_rank, n_kept_cols))
+        # Remove stale QR-drop list from a prior run in the same outdir
+        stale = os.path.join(outdir, "dropped_qr_dependent.txt")
+        if os.path.isfile(stale):
+            os.remove(stale)
+
+    np.savetxt(os.path.join(outdir, "kept_columns.txt"), keep_cols, fmt="%d")
 
     say("run_dopt_maxvol: running maxvol on A_work ({})...".format(A_work.shape))
     try:
